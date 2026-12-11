@@ -28,10 +28,23 @@ def db(method, table, params=None, body=None, prefer=None):
     return r.json() if r.text else []
 
 def tg(method, body=None):
-    r = requests.post(TG+"/"+method, json=body or {}, timeout=25)
-    d = r.json()
-    if not d.get("ok"): raise RuntimeError(str(d))
-    return d.get("result")
+    # Telegram may reset idle/short-lived connections; retry transient network errors.
+    last_error = None
+    for attempt in range(3):
+        try:
+            r = requests.post(TG+"/"+method, json=body or {}, timeout=25)
+            r.raise_for_status()
+            d = r.json()
+            if not d.get("ok"):
+                raise RuntimeError(str(d))
+            return d.get("result")
+        except requests.exceptions.RequestException as e:
+            last_error = e
+            if attempt < 2:
+                wait = 2 ** (attempt + 1)
+                log.warning("Telegram network error on %s (attempt %s/3): %s; retrying in %ss", method, attempt + 1, e, wait)
+                time.sleep(wait)
+    raise last_error
 
 def upsert(table, body):
     db("POST", table, body=body, prefer="resolution=merge-duplicates,return=minimal")
@@ -145,7 +158,11 @@ def on_callback(q):
 def poll_updates():
     rows=db("GET","bot_state",{"telegram_id":"eq.0","select":"state","limit":"1"})
     offset=int(rows[0]["state"]) if rows else 0
-    updates=tg("getUpdates",{"offset":offset,"timeout":0,"allowed_updates":["message","callback_query"]})
+    try:
+        updates=tg("getUpdates",{"offset":offset,"timeout":0,"allowed_updates":["message","callback_query"]})
+    except requests.exceptions.RequestException as e:
+        log.warning("Could not poll Telegram updates this cycle; will try again next run: %s", e)
+        return
     for u in updates[:100]:
         try:
             if "message" in u:on_message(u["message"])
